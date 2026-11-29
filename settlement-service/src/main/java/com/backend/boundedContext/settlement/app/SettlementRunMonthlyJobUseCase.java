@@ -71,6 +71,8 @@ public class SettlementRunMonthlyJobUseCase {
      * 연달아 온 요청(더블클릭)이 둘 다 접수돼 실패한 달을 아무도 모르게 다시 시작하거나 409가 로그로만 남는 일이 없다.
      * 다른 달 수동 실행이 아직 끝나지 않았으면 접수하되 status를 QUEUED로 알려 준다(스레드가 1개라 앞의 실행이 끝난 뒤 시작한다).
      * 스케줄러 실행(run)과 같은 달이 겹치는 경우는 Spring Batch가 막는다(실행 중이면 409로 끝나고 로그로만 남음. 드묾)
+     * 전제: settlement는 1대로 운영한다. synchronized와 접수 목록은 이 서버 안에서만 중복을 막으므로,
+     * 2대 이상이면 같은 달 실행 중 여부를 DB(Spring Batch 실행 기록) 기준으로 확인하도록 바꿔야 한다(공유 계약 문서 정산 절)
      */
     public synchronized SettlementRunStartResponse start(YearMonth targetMonth, SettlementTrigger trigger) {
         if (!SettlementPolicy.isClosedMonth(targetMonth, LocalDateTime.now())) {

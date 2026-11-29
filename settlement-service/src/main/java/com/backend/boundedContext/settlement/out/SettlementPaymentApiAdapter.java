@@ -26,7 +26,10 @@ public class SettlementPaymentApiAdapter implements SettlementPaymentPort {
         return paymentApi.transfer(command);
     }
 
-    /** payment-service 연결 전에는 PaymentApiClient가 예외를 던진다(원장 재대조는 설정으로 꺼 둠) */
+    /**
+     * 결제 서비스 내부 API로 같은 멱등 키의 지급 내역을 조회한다(결과 모름 재확인, 원장 재대조, 출력 대사)
+     * 지급 내역이 없으면 빈 값, 응답 없음이나 5xx는 예외로 넘겨 호출한 쪽이 다음 회차에 다시 확인한다
+     */
     @Override
     public Optional<TransferResultDto> findTransfer(String idempotencyKey) {
         return paymentApi.findTransfer(idempotencyKey);
