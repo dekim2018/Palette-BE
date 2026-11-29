@@ -78,7 +78,8 @@ public class SettlementPolicy {
     private final int retryBatchSize;
 
     // 원장 재대조(매일 03:35)와 출력 대사(매일 03:45) 사용 여부. 결제 서비스의 지급 내역 조회(findTransfer)로 확인한다.
-    // 기본 켜짐(SETTLEMENT_LEDGER_RECHECK_ENABLED), 결제 조회에 문제가 생기면 환경변수로 끈다
+    // 기본 켜짐(yaml 기본값 기준: application.yaml의 SETTLEMENT_LEDGER_RECHECK_ENABLED:true). 결제 조회에 문제가 생기면 환경변수로 끈다.
+    // 아래 @Value 기본값(false)은 yaml에 이 키가 없을 때만 쓰인다
     private final boolean ledgerRecheckEnabled;
 
     // 지급일이 오늘부터 며칠 전까지인 PAID 정산서를 다시 읽을지. 기본 2(T+1, 늦은 시각 지급 포함). 1 이상
