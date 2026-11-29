@@ -1,5 +1,9 @@
 # 로컬 개발 전용 설정. SPRING_PROFILES_ACTIVE=local로 켠다. 프로필 없이 실행(테스트, 배포)하면 적용되지 않는다.
 spring:
+  # 로컬 Docker PostgreSQL(infra/compose.yaml)의 정산 계정. 운영은 기본값 없이 .env 값을 받는다(application.yaml)
+  datasource:
+    username: ${SETTLEMENT_DB_USERNAME:settlement_user}
+    password: ${SETTLEMENT_DB_PASSWORD:settlement_user}
   jpa:
     show-sql: true
     properties:

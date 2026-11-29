@@ -10,11 +10,14 @@ spring:
     import: optional:file:.env[.properties],optional:file:../.env[.properties]
 
   # settlement-service와 같은 settlement 스키마, 같은 계정(settlement_user)을 쓴다.
+  # 계정은 기본값 없이 받는다. 값이 없으면 DB_USERNAME(palette)으로 조용히 접속하지 않고 아예 뜨지 않는다
+  # (compose.prod.yaml의 settlement가 :?로 막는 것과 같은 보호. k3s Secret은 infra/.env에서 만든다).
+  # 로컬은 application-local.yaml, 테스트는 src/test/resources/application.properties가 기본값을 준다.
   # 수집은 메시지 하나씩 처리해 커넥션을 많이 잡지 않는다(파드 하나 최대 5개)
   datasource:
     url: jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:5432}/${DB_NAME:palette}?currentSchema=settlement
-    username: ${SETTLEMENT_DB_USERNAME:${DB_USERNAME:settlement_user}}
-    password: ${SETTLEMENT_DB_PASSWORD:${DB_PASSWORD:settlement_user}}
+    username: ${SETTLEMENT_DB_USERNAME}
+    password: ${SETTLEMENT_DB_PASSWORD}
     driver-class-name: org.postgresql.Driver
     hikari:
       maximum-pool-size: 5
@@ -23,7 +26,8 @@ spring:
     open-in-view: false
     hibernate:
       # 스키마의 주인은 settlement-service다(Flyway로 바꾸고 validate로 검사). 이 서비스는 검사하지 않는다.
-      # 배포 순서상 이 서비스(k3s)가 settlement(Compose)보다 먼저 뜨므로, validate로 두면 새 마이그레이션이 적용되기 전에 뜨지 못한다
+      # 배포에서는 settlement가 먼저 다시 떠 마이그레이션을 끝낸 뒤 이 서비스를 배포한다(deploy.sh migrate_settlement_first).
+      # 로컬에서도 settlement-service를 먼저 띄운다
       ddl-auto: none
 
   # 마이그레이션은 settlement-service만 실행한다. 이 서비스는 Flyway를 넣지 않는다(테스트에서만 켬)

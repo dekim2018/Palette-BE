@@ -11,7 +11,10 @@
 # ai-service와 settlement-collector-service는 Compose가 아니라 같은 서버의 k3s(쿠버네티스)에서 돈다(infra/k8s/). 앱마다 따로 처리한다:
 #   빌드(palette-<앱>:<커밋>) → k3s에 넣기 → .env로 Secret 갱신 → 설정 적용 → 새 파드가 준비될 때까지 기다리기(실패하면 이전 버전으로 되돌림)
 # Compose 앱을 다시 만들기 전에 k3s 앱을 먼저 배포한다. gateway가 새 주소로 바뀌는 순간 k3s의 ai가 이미 준비돼 있게 하기 위함이다.
-# settlement-collector는 settlement(Compose)보다 먼저 뜨므로 스키마를 검사하지 않는다(ddl-auto none). 마이그레이션은 settlement가 실행한다.
+# 예외: settlement를 다시 빌드하는 배포(settlement-core의 엔티티·마이그레이션이 바뀐 경우 포함)에서는 settlement(Compose)를 k3s 앱보다 먼저 다시 만들고,
+#   healthy(Flyway 마이그레이션 끝)가 될 때까지 기다린 뒤 settlement-collector(k3s)를 배포한다(migrate_settlement_first).
+#   수집 서비스는 스키마를 검사하지 않아(ddl-auto none), 마이그레이션 전에 새 코드로 뜨면 아직 없는 컬럼에 쓰다 이벤트가 DLT로 빠지기 때문이다.
+#   그동안 옛 수집 파드는 새 스키마에서 돌므로, 정산 후보 테이블 마이그레이션은 옛 코드가 계속 동작하게(컬럼 추가는 null 허용이나 기본값) 만든다.
 # 처음 한 번 k3s를 설치해야 한다: sudo bash infra/scripts/setup-k3s.sh
 
 set -euo pipefail
@@ -153,6 +156,13 @@ main() {
         echo "▶ gateway 응답 실패 알림 무음 (배포가 끝나고 2분 뒤 풀림)"
     else
         echo "⚠ gateway 응답 실패 알림을 무음으로 하지 못했습니다(Grafana 확인). 배포는 계속합니다"
+    fi
+
+    # settlement를 다시 빌드했으면 k3s 앱(수집 서비스)보다 먼저 다시 만들어 마이그레이션을 끝낸다(머리말 참고).
+    # 실패하면 여기서 멈춰 수집 서비스와 나머지 Compose 앱은 그대로 둔다
+    if [[ " ${BUILD_SERVICES[*]} " == *" settlement "* ]]; then
+        DEPLOY_STAGE="settlement 마이그레이션"
+        migrate_settlement_first "$wait_limit"
     fi
 
     # k3s 앱을 Compose 재시작보다 먼저 배포한다(머리말 참고). 실패하면 여기서 멈춰 Compose 앱(gateway 주소 포함)은 그대로 둔다
@@ -304,6 +314,35 @@ pick_changed_apps() {
         RESTART_MONITORING=($(cut -d/ -f3 <<< "$monitoring" | sort -u))
     fi
     return 0
+}
+
+# settlement(Compose)만 먼저 다시 만들고 healthy가 될 때까지 기다린다. settlement는 뜰 때 Flyway 마이그레이션을 먼저 실행하므로,
+# healthy면 스키마가 새 코드에 맞춰졌다는 뜻이다. 그 뒤에 수집 서비스(k3s)를 배포한다(머리말 참고).
+#   --no-deps: settlement 컨테이너만 다시 만든다(DB·Kafka는 데이터 서버에 있어 의존 컨테이너가 없다)
+#   $1: 기다릴 최대 시간(초)
+migrate_settlement_first() {
+    local wait_limit="$1" started=$SECONDS status
+    echo "▶ settlement 먼저 재시작 (마이그레이션을 끝낸 뒤 수집 서비스 배포, 최대 ${wait_limit}초)"
+    docker compose -f infra/compose.prod.yaml up -d --no-deps settlement
+    while true; do
+        status="$(docker inspect -f '{{.State.Health.Status}}' palette-settlement 2>/dev/null || echo "없음")"
+        case "$status" in
+            healthy)
+                echo "  settlement 준비됨 ($(( SECONDS - started ))초)"
+                return 0
+                ;;
+            starting) ;;
+            *)
+                fail_with_logs "palette-settlement 상태가 ${status}입니다 (마이그레이션 실패일 수 있음). 수집 서비스는 배포하지 않았습니다" settlement
+                return 1
+                ;;
+        esac
+        if (( SECONDS - started >= wait_limit )); then
+            fail_with_logs "settlement가 ${wait_limit}초 안에 뜨지 않았습니다. 수집 서비스는 배포하지 않았습니다" settlement
+            return 1
+        fi
+        sleep 5
+    done
 }
 
 # k3s 앱이 함께 쓰는 설정을 적용한다: 네임스페이스, 자동 스케일링(Prometheus Adapter), 로그·지표 수집기(Alloy).
