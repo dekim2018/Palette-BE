@@ -73,12 +73,12 @@ public class ApiV1SellerCouponController {
     @Operation(summary = "쿠폰 한 달 사용 집계",
             description = "내 상품 쿠폰이 그 달에 사용(USED)된 횟수와 할인 합계. month(yyyy-MM, 한국 시간 기준)가 없으면 이번 달. "
                     + "예약 중이거나 결제 전 취소, 만료로 해제된 것은 세지 않는다")
-    @ApiResponse(responseCode = "400", description = "400-INVALID_REQUEST month 형식이 yyyy-MM이 아님")
+    @ApiResponse(responseCode = "400", description = "400-INVALID_REQUEST month 형식이 yyyy-MM이 아니거나 연도가 2000~2100 밖")
     @ApiResponse(responseCode = "403", description = "403-SELLER_NOT_APPROVED")
     @GetMapping("/stats")
     public RsData<SellerCouponMonthlyStatsDto> getMonthlyStats(
             @AuthenticationPrincipal AuthMember authMember,
-            @Parameter(description = "집계할 달(yyyy-MM). 없으면 이번 달", example = "2026-11")
+            @Parameter(description = "집계할 달(yyyy-MM, 연도 2000~2100). 없으면 이번 달", example = "2026-11")
             @RequestParam(required = false) String month
     ) {
         return RsData.of("200-1", "쿠폰 사용 집계를 조회했습니다.",
@@ -120,12 +120,21 @@ public class ApiV1SellerCouponController {
         return RsData.of("200-1", "쿠폰을 중지했습니다.");
     }
 
+    /** 집계할 수 있는 연도 범위. 형식만 맞는 극단적인 값(+999999999-12)이 다음 달 계산에서 500이 되지 않게 막는다 */
+    static final int MIN_STATS_YEAR = 2000;
+    static final int MAX_STATS_YEAR = 2100;
+
     private static YearMonth parseMonth(String month) {
         if (month == null || month.isBlank()) return YearMonth.now();
+        YearMonth parsed;
         try {
-            return YearMonth.parse(month.trim());
+            parsed = YearMonth.parse(month.trim());
         } catch (DateTimeParseException e) {
             throw new DomainException(GlobalErrorCode.INVALID_REQUEST);
         }
+        if (parsed.getYear() < MIN_STATS_YEAR || parsed.getYear() > MAX_STATS_YEAR) {
+            throw new DomainException(GlobalErrorCode.INVALID_REQUEST);
+        }
+        return parsed;
     }
 }

@@ -819,6 +819,8 @@ public record TransferResultDto(String idempotencyKey, Long walletTransactionId,
 
 관리자 수동 실행(`POST /api/v1/admin/settlements/runs`)은 실행할 수 있는지만 확인하고 202로 바로 돌아옵니다. 결과는 실행 기록(`GET /api/v1/admin/settlements/runs`)으로 봅니다.
 
+**운영 대수 전제**: settlement는 1대로 운영합니다. 수동 실행 접수(같은 달 중복 409)는 서버 안의 잠금(`synchronized`)과 접수 목록으로 막고, 스케줄러(월 정산, 지급, 결과 모름 재확인, 원장 재대조, 출력 대사, 사전 판별, 운영 알림)도 서버마다 돌기 때문입니다. 2대 이상으로 늘리면 스케줄러는 ShedLock이나 PostgreSQL advisory lock으로 한 서버만 실행하게 하고, 수동 실행 접수는 같은 달 실행 중 여부를 DB(Spring Batch 실행 기록) 기준으로 확인하도록 바꿔야 합니다.
+
 ### 관리자 실패 거래 공통 형식 (AdminFailureItem)
 
 관리자 실패 거래 화면(A7)은 서비스마다 `GET /api/v1/admin/{서비스}/failures`를 불러 결과를 한 표로 합칩니다. 그래서 모든 서비스가 `common`의 `com.backend.shared.admin.dto.AdminFailureItem`으로 돌려줍니다.
