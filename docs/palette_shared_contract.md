@@ -810,6 +810,7 @@ public record TransferResultDto(String idempotencyKey, Long walletTransactionId,
 - **배포 순서: 마이그레이션이 먼저입니다.** `settlement`를 다시 빌드하는 배포(`settlement-core`가 바뀐 경우 포함)에서 `deploy.sh`는 `settlement`(Compose)를 먼저 다시 만들고, healthy(Flyway 마이그레이션 끝)가 된 뒤에 수집 서비스(k3s)를 배포합니다(`migrate_settlement_first`). `settlement`가 뜨지 못하면 수집 서비스는 배포하지 않고 멈춥니다. 수집 서비스는 스키마를 검사하지 않아, 마이그레이션 전에 새 코드로 뜨면 아직 없는 컬럼에 쓰다 이벤트가 DLT로 빠지기 때문입니다. 로컬에서도 `settlement-service`를 먼저 띄웁니다.
 - 마이그레이션이 끝나고 새 수집 파드가 뜨기 전까지는 옛 수집 코드가 새 스키마에서 돕니다. 그래서 정산 후보 테이블 마이그레이션은 옛 코드가 계속 동작하게 만듭니다(컬럼 추가는 null 허용이나 기본값, 컬럼 삭제·이름 변경은 코드가 더 이상 쓰지 않게 바꾼 다음 배포에서).
 - 정책 값(`custom.settlement.feeRate` 등)은 두 서비스의 `application.yaml`에 같은 값으로 둡니다. 수수료율은 후보를 만들 때 저장되므로 특히 같아야 합니다.
+  - 예외: 지급에만 쓰는 값(`custom.settlement.retryIntervalMinutes` 등)은 수집 서비스가 쓰지 않아 달라도 됩니다. 운영에서 지급 재시도 간격은 `settlement`가 120분(`compose.prod.yaml`의 `SETTLEMENT_RETRY_INTERVAL_MINUTES`)이고, 수집 서비스는 이 값을 `.env`에서 받지 않아 기본값 10분으로 뜹니다. 수집 서비스가 이런 값을 쓰게 되면 `infra/k8s/settlement-collector/deployment.yaml`의 env에 `settlement`와 같은 값을 넣습니다.
 - 수집 서비스는 Outbox 릴레이를 끕니다(`custom.outbox.relayEnabled: false`). 같은 스키마의 `outbox_event`는 `settlement-service`의 릴레이가 발행합니다.
 
 `settlement-service`는 다른 서비스와 아래처럼 연결합니다.

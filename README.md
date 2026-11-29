@@ -72,7 +72,8 @@ nginx → gateway(JWT 검사) → 서비스 → (HTTP / Kafka) → 다른 서비
 ```
 beadv8_2_TRSS_BE
 ├── settings.gradle.kts             # 모듈 등록
-├── build.gradle.kts                # 모든 모듈 공통 설정(allprojects)
+├── build.gradle.kts                # 모든 모듈 공통 설정(allprojects) + 루트 모놀리스
+├── src                             # 기존 모놀리스(Application.java, db/migration). 서비스로 옮기고 남은 부분으로, `./gradlew :bootRun`(8080)으로 실행
 ├── common                          # 모든 서비스가 같이 쓰는 global·shared·standard (라이브러리)
 ├── gateway
 ├── member-service
