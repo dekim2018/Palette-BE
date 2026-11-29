@@ -252,6 +252,8 @@ services:
   # 처음 띄우기 전에 운영 DB의 정산 테이블을 public에서 settlement로 옮겨야 한다(settlement-service V1 파일 주석 참고).
   #   옮기기 전에 뜨면 빈 settlement 스키마에 V1으로 빈 테이블을 만들어 버린다.
   # 회원, 결제와 HTTP로 연결돼 정산 스케줄러는 기본으로 켜져 있다. 문제가 생기면 .env에 SETTLEMENT_SCHEDULING_ENABLED=false로 끈다.
+  # 구매 확정 이벤트(order.events)를 받아 정산 후보를 만드는 수집은 정산 수집 서비스(settlement-collector, k3s)가 한다(infra/k8s/settlement-collector).
+  # 두 서비스가 같은 settlement 스키마를 쓰고, 마이그레이션은 이 서비스만 실행한다.
   settlement:
     build:
       context: ..

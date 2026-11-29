@@ -1,7 +1,8 @@
 # syntax=docker/dockerfile:1
 # 운영 배포용 앱 이미지. JDK 이미지에서 jar를 빌드하고, 실행 이미지에는 JRE와 jar만 담는다.
 #
-# gateway와 서비스 7개(compose.prod.yaml의 gateway·member·market·payment·settlement·delivery·notification·ai)가 이 파일 하나로 이미지를 만든다.
+# gateway와 서비스 8개(compose.prod.yaml의 gateway·member·market·payment·settlement·delivery·notification, k3s의 ai·settlement-collector)가 이 파일 하나로 이미지를 만든다.
+# settlement-core는 실행 jar가 아닌 라이브러리라 이미지를 만들지 않고, settlement와 settlement-collector 빌드에 함께 들어간다.
 # 1단계(build)는 MODULE과 상관없이 모든 서비스에서 똑같아서, compose가 여러 개를 같이 빌드하면
 # Docker(BuildKit)가 같은 작업으로 보고 한 번만 실행한다. 2단계에서 MODULE로 자기 jar만 가져간다.
 
@@ -17,7 +18,9 @@ COPY gateway/build.gradle.kts gateway/
 COPY member-service/build.gradle.kts member-service/
 COPY market-service/build.gradle.kts market-service/
 COPY payment-service/build.gradle.kts payment-service/
+COPY settlement-core/build.gradle.kts settlement-core/
 COPY settlement-service/build.gradle.kts settlement-service/
+COPY settlement-collector-service/build.gradle.kts settlement-collector-service/
 COPY delivery-service/build.gradle.kts delivery-service/
 COPY notification-service/build.gradle.kts notification-service/
 COPY ai-service/build.gradle.kts ai-service/
@@ -28,12 +31,14 @@ COPY gateway/src gateway/src
 COPY member-service/src member-service/src
 COPY market-service/src market-service/src
 COPY payment-service/src payment-service/src
+COPY settlement-core/src settlement-core/src
 COPY settlement-service/src settlement-service/src
+COPY settlement-collector-service/src settlement-collector-service/src
 COPY delivery-service/src delivery-service/src
 COPY notification-service/src notification-service/src
 COPY ai-service/src ai-service/src
 
-# Gradle을 한 번만 띄워 실행 jar 7개를 같이 만든다. common은 한 번만 컴파일해 7개가 같이 쓴다.
+# Gradle을 한 번만 띄워 실행 jar를 같이 만든다(기본 9개). common은 한 번만 컴파일해 모든 jar가 같이 쓴다.
 #   --parallel   : 서로 기다릴 필요 없는 서비스 컴파일을 Gradle 하나 안에서 동시에 돌린다
 #   --build-cache: 이전 배포와 코드가 같은 모듈은 컴파일 결과를 캐시에서 꺼내 쓴다
 #   -x test      : 테스트는 CI에서 돌리므로 생략한다
@@ -42,7 +47,7 @@ COPY ai-service/src ai-service/src
 #   지우려면 서버에서 docker builder prune
 # SERVICES: 만들 jar 목록. 기본은 전부. deploy.sh가 바뀐 앱만 빌드할 때 --build-arg로 그 앱만 넘긴다(예: "market-service").
 #   한 번의 배포에서 빌드하는 이미지는 모두 같은 값을 받으므로, 이 단계는 여전히 한 번만 돈다.
-ARG SERVICES="gateway member-service market-service payment-service settlement-service delivery-service notification-service ai-service"
+ARG SERVICES="gateway member-service market-service payment-service settlement-service settlement-collector-service delivery-service notification-service ai-service"
 RUN --mount=type=cache,target=/root/.gradle \
     chmod +x gradlew \
     && ./gradlew --no-daemon --parallel --build-cache -x test \
@@ -82,7 +87,8 @@ ENV MANAGEMENT_SERVER_PORT=9091
 # 이 주소가 있을 때만 추적을 내보낸다. 로컬 bootRun·테스트에는 없어서 아무 데도 보내지 않는다. k3s ai는 deployment에서 내부 IP로 덮어쓴다
 ENV MANAGEMENT_OPENTELEMETRY_TRACING_EXPORT_OTLP_ENDPOINT=http://tempo:4318/v1/traces
 
-# gateway 8000, member-service 8081, market-service 8082, payment-service 8083, settlement-service 8084, delivery-service 8085, notification-service 8086, ai-service 8087
+# gateway 8000, member-service 8081, market-service 8082, payment-service 8083, settlement-service 8084, delivery-service 8085, notification-service 8086, ai-service 8087,
+# settlement-collector-service 8088
 # (각 application.yaml의 server.port). 9091은 관리 포트(위)
-EXPOSE 8000 8081 8082 8083 8084 8085 8086 8087 9091
+EXPOSE 8000 8081 8082 8083 8084 8085 8086 8087 8088 9091
 ENTRYPOINT ["java", "-jar", "app.jar"]

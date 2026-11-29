@@ -798,13 +798,25 @@ public record TransferResultDto(String idempotencyKey, Long walletTransactionId,
 
 ## 6. settlement
 
-정산은 `settlement-service`(포트 8084, DB 스키마 `settlement`)입니다. 다른 서비스와는 아래처럼 연결합니다.
+정산은 두 서비스로 나뉩니다. 둘 다 DB 스키마 `settlement`를 같은 계정(`settlement_user`)으로 씁니다.
+
+| 서비스 | 실행 위치 | 맡는 일 |
+| --- | --- | --- |
+| `settlement-collector-service` (포트 8088) | k3s (`infra/k8s/settlement-collector`) | 수집: 구매 확정 이벤트(`order.events`)를 받아 정산 후보를 만든다. 스케줄러가 없어 파드를 `order.events` 파티션 수(3)까지 늘릴 수 있다 |
+| `settlement-service` (포트 8084) | Compose | 사전 판별, 월 정산 확정(Spring Batch), 지급, 결과 모름 재확인, 원장 재대조, 출력 대사, 관리자와 판매자 API, 판매자 제재 이벤트 |
+
+- 공통 코드는 라이브러리 모듈 `settlement-core`에 있습니다: 엔티티, 상태 규칙, 정책(`SettlementPolicy`), 리포지토리, 정산 후보 생성(`SettlementCreateCandidatesUseCase`), Flyway 마이그레이션(`db/migration`).
+- **스키마의 주인은 `settlement-service`입니다.** 마이그레이션은 이 서비스만 실행하고(`ddl-auto: validate`), 수집 서비스는 Flyway 없이 `ddl-auto: none`으로 뜹니다. 배포 순서상 k3s 앱(수집)이 Compose 앱(정산)보다 먼저 뜨기 때문입니다. 정산 후보 테이블을 바꾸는 마이그레이션은 수집 서비스가 새 컬럼 없이도 동작하는 순서(컬럼 추가 → 수집이 쓰기 시작)로 나눕니다.
+- 정책 값(`custom.settlement.feeRate` 등)은 두 서비스의 `application.yaml`에 같은 값으로 둡니다. 수수료율은 후보를 만들 때 저장되므로 특히 같아야 합니다.
+- 수집 서비스는 Outbox 릴레이를 끕니다(`custom.outbox.relayEnabled: false`). 같은 스키마의 `outbox_event`는 `settlement-service`의 릴레이가 발행합니다.
+
+`settlement-service`는 다른 서비스와 아래처럼 연결합니다.
 
 | 방향 | 구현 | 동작 |
 | --- | --- | --- |
 | 정산 → 회원 (`getSeller`, `getSellers`, `findSellerByMemberId`) | `settlement-service`의 `MemberApiClient` (HTTP, `/internal/v1/sellers`) | 판매자 상태(제재 여부), 지급 대상 회원 ID, 상호명 조회. 회원 서비스가 응답하지 않으면 502로, 지급이라면 그 정산서는 실패로 기록되고 재시도 |
 | 정산 → 결제 (`transfer`, `findTransfer`) | `settlement-service`의 `PaymentApiClient` (HTTP, `/internal/v1/payments/transfers`) | 4xx는 결제가 거절(정산서 실패 기록), 5xx와 응답 없음은 결과 모름(정산서 PROCESSING, 재확인 스케줄러가 `findTransfer`로 확정). 지급 내역이 없으면 `data: null` → `Optional.empty` |
-| 주문 → 정산 (`OrderConfirmedEvent`) | 없음 (Kafka `order.events`) | 그대로 동작 |
+| 주문 → 정산 수집 (`OrderConfirmedEvent`) | 없음 (Kafka `order.events`, `settlement-collector-service`) | 그대로 동작 |
 
 정산 스케줄러는 기본으로 켜져 있습니다(`SETTLEMENT_SCHEDULING_ENABLED` 기본 true). 개발 서버의 재시도 간격은 120분입니다(`SETTLEMENT_RETRY_INTERVAL_MINUTES`).
 
@@ -912,10 +924,11 @@ public interface SettlementApi {
 
 | 이벤트 | 처리 | 멱등 기준 |
 | --- | --- | --- |
-| `OrderConfirmedEvent` | 주문 항목마다 정산 후보 생성(수수료 = 판매가 × 10 ÷ 100 버림, 정산월 = 확정일 KST 기준 월) | `processed_event`(eventId, `settlement`)로 재전달을 거르고, `settlement_candidate.order_item_id` 유니크로 한 번 더 막음 |
-| `SellerSanctionedEvent` | `holdSeller(sellerId, reason)`와 같은 처리, 처리 이력 trigger `EVENT` | `processed_event`(eventId, `settlement`), 지급 전 정산서만 HOLD로 바꾸므로 다시 와도 결과가 같다 |
+| `OrderConfirmedEvent` (수집 서비스) | 주문 항목마다 정산 후보 생성(수수료 = 판매가 × 10 ÷ 100 버림, 정산월 = 확정일 KST 기준 월) | `processed_event`(eventId, `settlement.order-confirmed`)로 재전달을 거르고, `settlement_candidate.order_item_id` 유니크로 한 번 더 막음 |
+| `SellerSanctionedEvent` (정산 서비스) | `holdSeller(sellerId, reason)`와 같은 처리, 처리 이력 trigger `EVENT` | `processed_event`(eventId, `settlement`), 지급 전 정산서만 HOLD로 바꾸므로 다시 와도 결과가 같다 |
 
-- Kafka 토픽 `order.events`를 `@KafkaListener`(groupId `settlement`)로 받는다(TRSS-139). 같은 토픽의 다른 주문 이벤트는 무시한다. `order.events`의 `OrderPaidEvent`도 `eventType` 헤더로 거른다(정산 코드 변경 없음).
+- Kafka 토픽 `order.events`를 수집 서비스의 `SettlementOrderConfirmedListener`(groupId `settlement-collector`)가 받는다. 같은 토픽의 다른 주문 이벤트는 무시한다. `order.events`의 `OrderPaidEvent`도 `eventType` 헤더로 거른다(정산 코드 변경 없음).
+- 수집을 `settlement-service`(groupId `settlement`)에서 옮기면서 groupId가 바뀌어, 수집 서비스는 처음 구독할 때 `auto-offset-reset: earliest`로 Kafka에 남은 이벤트(보관 72시간)를 처음부터 읽습니다. 처리 기록 이름(`settlement.order-confirmed`)은 그대로라 이미 처리한 이벤트는 건너뜁니다. 정산 서비스가 72시간 넘게 멈춘 뒤 옮기는 경우가 아니면 빠지는 이벤트가 없습니다.
 - `order.events`에 실리는 `OrderReturnedEvent`도 `eventType` 헤더로 거르고, 헤더가 없으면 봉투를 읽어 거른다(정산 코드 변경 없음). 반품된 주문은 구매 확정되지 않아 정산 후보가 생기지 않는다.
 - `SellerSanctionedEvent`는 토픽 `seller.events`를 같은 groupId `settlement`로 받는다(`SettlementSellerEventListener`). 같은 토픽의 다른 판매자 이벤트(철회 요청·철회 거절)는 정산이 할 일이 없어 무시한다. 회원은 `holdSeller`를 부르지 않는다(TRSS-161).
 - 이벤트가 오기 전에 지급이 도는 틈은 지급 직전 확인으로 막는다. 정산서를 지급하기 직전에 판매자 상태가 `SANCTIONED`이면 지급하지 않고 HOLD로 바꾼다(처리 이력 trigger는 지급을 시작한 경로). 제재 뒤에 새로 만들어지는 정산서는 월 정산 집계가 판매자 상태를 보고 처음부터 HOLD로 만든다.

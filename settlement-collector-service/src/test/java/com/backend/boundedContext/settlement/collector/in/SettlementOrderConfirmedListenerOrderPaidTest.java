@@ -1,4 +1,4 @@
-package com.backend.boundedContext.settlement.in.eventListener;
+package com.backend.boundedContext.settlement.collector.in;
 
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.mockito.Mockito.mock;
@@ -12,7 +12,7 @@ import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
-import com.backend.boundedContext.settlement.app.SettlementFacade;
+import com.backend.boundedContext.settlement.app.SettlementCreateCandidatesUseCase;
 import com.backend.global.eventConsumer.ProcessedEvents;
 import com.backend.global.outbox.EventMessages;
 import com.backend.global.outbox.OutboxEvent;
@@ -29,14 +29,14 @@ import tools.jackson.databind.json.JsonMapper;
  * 배송 분리(TRSS-182) 뒤 order.events에 OrderPaidEvent가 함께 실려도 정산 컨슈머가 무시하는지 확인함.
  * 정산 코드는 바꾸지 않는다는 계약(palette_shared_contract 6장)의 근거. 봉투 읽기는 실제 EventMessages를 쓴다.
  */
-class SettlementEventListenerOrderPaidTest {
+class SettlementOrderConfirmedListenerOrderPaidTest {
 
     private final JsonMapper jsonMapper = JsonMapper.builder().build();
     private final EventMessages eventMessages = new EventMessages(jsonMapper, new OutboxEventTypes());
-    private final SettlementFacade settlementFacade = mock(SettlementFacade.class);
+    private final SettlementCreateCandidatesUseCase createCandidates = mock(SettlementCreateCandidatesUseCase.class);
     private final ProcessedEvents processedEvents = mock(ProcessedEvents.class);
-    private final SettlementEventListener listener =
-            new SettlementEventListener(settlementFacade, eventMessages, processedEvents);
+    private final SettlementOrderConfirmedListener listener =
+            new SettlementOrderConfirmedListener(createCandidates, eventMessages, processedEvents);
 
     @Test
     @DisplayName("eventType 헤더가 OrderPaidEvent면 payload를 읽지 않고 무시한다(처리 기록도 남기지 않음)")
@@ -46,7 +46,7 @@ class SettlementEventListenerOrderPaidTest {
 
         assertThatCode(() -> listener.handle(record)).doesNotThrowAnyException();
 
-        verifyNoInteractions(processedEvents, settlementFacade);
+        verifyNoInteractions(processedEvents, createCandidates);
     }
 
     @Test
@@ -56,7 +56,7 @@ class SettlementEventListenerOrderPaidTest {
 
         assertThatCode(() -> listener.handle(record)).doesNotThrowAnyException();
 
-        verifyNoInteractions(processedEvents, settlementFacade);
+        verifyNoInteractions(processedEvents, createCandidates);
     }
 
     @Test
@@ -70,7 +70,7 @@ class SettlementEventListenerOrderPaidTest {
 
         assertThatCode(() -> listener.handle(record)).doesNotThrowAnyException();
 
-        verifyNoInteractions(processedEvents, settlementFacade);
+        verifyNoInteractions(processedEvents, createCandidates);
     }
 
     private static OrderPaidEvent paidEvent() {

@@ -1,4 +1,4 @@
-package com.backend.boundedContext.settlement.in;
+package com.backend.boundedContext.settlement.collector.in;
 
 import com.backend.boundedContext.settlement.app.SettlementCreateCandidatesUseCase;
 import com.backend.boundedContext.settlement.domain.SettlementCandidate;
@@ -58,7 +58,8 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
 /**
- * 구매 확정 이벤트가 outbox → 릴레이 → Kafka(order.events) → 정산 컨슈머를 거쳐 정산 후보가 되는지 확인한다(TRSS-133 5-1).
+ * 구매 확정 이벤트가 outbox → 릴레이 → Kafka(order.events) → 정산 수집 서비스의 컨슈머를 거쳐 정산 후보가 되는지 확인한다.
+ * settlement-service에 있던 테스트를 수집 서비스 분리와 함께 옮겼다(후보 생성, 재전달 무시, 실패 재시도와 DLT, 모르는 이벤트 무시).
  * Kafka는 EmbeddedKafka(테스트 JVM 안의 브로커), DB는 로컬 Docker PostgreSQL을 쓴다. 릴레이는 직접 호출한다.
  *
  * 이 테스트는 outbox를 혼자 읽는다고 가정한다. 아래 경우에는 실패하거나 로컬 DB를 바꿀 수 있다.
@@ -73,7 +74,7 @@ import static org.mockito.Mockito.verify;
 })
 // 컨슈머가 구독하기 전에 토픽을 운영과 같은 파티션 수(3)로 만들어 둔다(OutboxKafkaIntegrationTest와 같은 이유)
 @EmbeddedKafka(topics = "order.events", partitions = 3, bootstrapServersProperty = "spring.kafka.bootstrap-servers")
-class SettlementOutboxRelayIntegrationTest {
+class SettlementCollectorOutboxRelayIntegrationTest {
 
     private static final Duration WAIT = Duration.ofSeconds(20);
 
@@ -122,7 +123,7 @@ class SettlementOutboxRelayIntegrationTest {
     }
 
     @Test
-    @DisplayName("구매 확정 이벤트는 outbox에 PENDING으로 저장되고, 릴레이가 Kafka로 보내면 정산 컨슈머가 후보를 만든다")
+    @DisplayName("구매 확정 이벤트는 outbox에 PENDING으로 저장되고, 릴레이가 Kafka로 보내면 수집 서비스 컨슈머가 후보를 만든다")
     void kafkaConsumerCreatesCandidates() {
         UUID eventId = publish();
 

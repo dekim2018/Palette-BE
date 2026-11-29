@@ -82,7 +82,11 @@ public class SettlementFacade {
 
     // ================= 정산 후보 생성 (구매 확정 이벤트) =================
 
-    /** 구매 확정된 주문 항목마다 정산 후보 생성. @return 새로 만든 후보 수 */
+    /**
+     * 구매 확정된 주문 항목마다 정산 후보 생성. @return 새로 만든 후보 수
+     * 운영에서 후보는 정산 수집 서비스(settlement-collector-service)가 구매 확정 이벤트로 만든다.
+     * 이 서비스에서는 시드 데이터(SettlementDataInit)와 테스트가 같은 로직(settlement-core)을 부를 때만 쓴다
+     */
     @Transactional
     public int createCandidates(Long orderId, LocalDateTime confirmedAt, List<ConfirmedOrderItemDto> items) {
         return settlementCreateCandidatesUseCase.createCandidates(orderId, confirmedAt, items);

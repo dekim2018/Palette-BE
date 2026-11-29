@@ -8,23 +8,31 @@
 #
 # 서버의 .env(infra/.env)는 Git이 관리하지 않으므로 배포해도 그대로 남는다.
 #
-# ai-service만 Compose가 아니라 같은 서버의 k3s(쿠버네티스)에서 돈다(TRSS-327, infra/k8s/). ai는 따로 처리한다:
-#   빌드(palette-ai:<커밋>) → k3s에 넣기 → .env로 Secret 갱신 → 설정 적용 → 새 파드가 준비될 때까지 기다리기(실패하면 이전 버전으로 되돌림)
-# Compose 앱을 다시 만들기 전에 ai를 먼저 배포한다. gateway가 새 주소로 바뀌는 순간 k3s의 ai가 이미 준비돼 있게 하기 위함이다.
+# ai-service와 settlement-collector-service는 Compose가 아니라 같은 서버의 k3s(쿠버네티스)에서 돈다(infra/k8s/). 앱마다 따로 처리한다:
+#   빌드(palette-<앱>:<커밋>) → k3s에 넣기 → .env로 Secret 갱신 → 설정 적용 → 새 파드가 준비될 때까지 기다리기(실패하면 이전 버전으로 되돌림)
+# Compose 앱을 다시 만들기 전에 k3s 앱을 먼저 배포한다. gateway가 새 주소로 바뀌는 순간 k3s의 ai가 이미 준비돼 있게 하기 위함이다.
+# settlement-collector는 settlement(Compose)보다 먼저 뜨므로 스키마를 검사하지 않는다(ddl-auto none). 마이그레이션은 settlement가 실행한다.
 # 처음 한 번 k3s를 설치해야 한다: sudo bash infra/scripts/setup-k3s.sh
 
 set -euo pipefail
 
 # Compose 앱 서비스 목록. compose.prod.yaml의 서비스 이름이고, 소스 폴더는 module_dir(gateway만 gateway, 나머지는 <이름>-service), 컨테이너는 palette-<이름>이다.
-# 서비스가 분리되면 여기에 추가한다. ai는 k3s에서 돌아 여기에 없다(아래 AI_*)
+# 서비스가 분리되면 여기에 추가한다. k3s에서 도는 앱은 여기에 없다(아래 K3S_*)
 APP_SERVICES=(gateway member market payment settlement delivery notification)
+# Compose 앱 소스 폴더 말고도 바뀌면 그 앱을 다시 빌드할 폴더(정규식). settlement는 settlement-core를 함께 쓴다
+declare -A APP_EXTRA_PATHS=([settlement]='^settlement-core/')
 
-# k3s에서 도는 ai. 이미지 이름, 소스 폴더, 쿠버네티스 네임스페이스
-AI_IMAGE=palette-ai
-AI_MODULE=ai-service
-AI_NAMESPACE=palette
-# ai 이미지에 들어가는 공통 파일. 아래 SHARED_PATHS에서 compose.prod.yaml만 뺐다(ai 이미지는 compose 설정을 쓰지 않는다)
-AI_SHARED_PATHS='^(common/|gradle/|gradlew$|build\.gradle\.kts$|settings\.gradle\.kts$|lombok\.config$|Dockerfile$)'
+# k3s에서 도는 앱. 앱 이름 = infra/k8s/<이름>/ 폴더 = Deployment·컨테이너 이름. 이미지는 palette-<이름>, Secret은 <이름>-env
+K3S_APPS=(ai settlement-collector)
+K3S_NAMESPACE=palette
+# 앱 이름 → 소스 폴더(Gradle 모듈)
+declare -A K3S_MODULE=([ai]=ai-service [settlement-collector]=settlement-collector-service)
+# 그 앱 소스 폴더 말고도 바뀌면 다시 빌드할 폴더(정규식, 없으면 빈 값). settlement-collector는 settlement-core를 함께 쓴다
+declare -A K3S_EXTRA_PATHS=([ai]='' [settlement-collector]='^settlement-core/')
+# k3s 앱 이미지에 들어가는 공통 파일. 아래 SHARED_PATHS에서 compose.prod.yaml만 뺐다(k3s 앱 이미지는 compose 설정을 쓰지 않는다)
+K3S_SHARED_PATHS='^(common/|gradle/|gradlew$|build\.gradle\.kts$|settings\.gradle\.kts$|lombok\.config$|Dockerfile$)'
+# 앱마다 이번에 다시 빌드할지(true/false), 지금 떠 있는 이미지 태그, 배포 전 태그(되돌리기와 이미지 정리에 씀)
+declare -A K3S_BUILD=() K3S_TAG=() K3S_PREVIOUS_TAG=()
 
 # 서비스 이름 → 소스 폴더(Gradle 모듈) 이름
 module_dir() {
@@ -110,24 +118,29 @@ main() {
     echo "▶ 바뀐 앱 고르기"
     pick_changed_apps "$current"
 
-    # k3s에 접속되는지, 지금 떠 있는 ai 이미지 태그가 무엇인지 본다. k3s에 ai가 아직 없으면(처음 배포) ai를 빌드한다
+    # k3s에 접속되는지, 앱마다 지금 떠 있는 이미지 태그가 무엇인지 본다. k3s에 아직 없는 앱(처음 배포)은 빌드한다
     DEPLOY_STAGE="k3s 확인"
     if ! kubectl get nodes > /dev/null 2>&1; then
         DEPLOY_REASON="k3s에 접속하지 못했습니다. 처음이면 sudo bash infra/scripts/setup-k3s.sh 로 설치하세요"
         return 1
     fi
-    AI_DEPLOYED_TAG="$(kubectl -n "$AI_NAMESPACE" get deploy ai -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null | sed 's/^.*://' || true)"
-    if [ -z "$AI_DEPLOYED_TAG" ] && ! $BUILD_AI; then
-        echo "  k3s에 ai가 아직 없음 → ai 빌드"
-        BUILD_AI=true
-    fi
+    local app
+    for app in "${K3S_APPS[@]}"; do
+        K3S_TAG[$app]="$(kubectl -n "$K3S_NAMESPACE" get deploy "$app" -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null | sed 's/^.*://' || true)"
+        if [ -z "${K3S_TAG[$app]}" ] && ! ${K3S_BUILD[$app]}; then
+            echo "  k3s에 ${app}가 아직 없음 → ${app} 빌드"
+            K3S_BUILD[$app]=true
+        fi
+    done
 
     DEPLOY_STAGE="빌드·재시작"
     # Dockerfile의 공통 빌드 단계가 바뀐 앱 jar만 만들게 한다(기본은 jar 전부). 예: "gateway market-service ai-service"
-    # Compose 앱과 ai에 같은 목록을 넘겨야 공통 빌드 단계(Gradle)를 한 번만 돌고 캐시를 같이 쓴다
+    # Compose 앱과 k3s 앱에 같은 목록을 넘겨야 공통 빌드 단계(Gradle)를 한 번만 돌고 캐시를 같이 쓴다
     local modules="" s
     for s in "${BUILD_SERVICES[@]}"; do modules+="$(module_dir "$s") "; done
-    $BUILD_AI && modules+="${AI_MODULE} "
+    for app in "${K3S_APPS[@]}"; do
+        ${K3S_BUILD[$app]} && modules+="${K3S_MODULE[$app]} "
+    done
     if [ "${#BUILD_SERVICES[@]}" -gt 0 ]; then
         echo "▶ 빌드: ${BUILD_SERVICES[*]}"
         "${compose[@]}" build --build-arg SERVICES="$modules" "${BUILD_SERVICES[@]}"
@@ -142,9 +155,13 @@ main() {
         echo "⚠ gateway 응답 실패 알림을 무음으로 하지 못했습니다(Grafana 확인). 배포는 계속합니다"
     fi
 
-    # ai를 Compose 재시작보다 먼저 배포한다(머리말 참고). 실패하면 여기서 멈춰 Compose 앱(gateway 주소 포함)은 그대로 둔다
-    DEPLOY_STAGE="ai(k3s) 배포"
-    deploy_ai "$modules" "$wait_limit"
+    # k3s 앱을 Compose 재시작보다 먼저 배포한다(머리말 참고). 실패하면 여기서 멈춰 Compose 앱(gateway 주소 포함)은 그대로 둔다
+    DEPLOY_STAGE="k3s 공통 설정 적용"
+    prepare_k3s
+    for app in "${K3S_APPS[@]}"; do
+        DEPLOY_STAGE="${app}(k3s) 배포"
+        deploy_k3s_app "$app" "$modules" "$wait_limit"
+    done
 
     DEPLOY_STAGE="빌드·재시작"
     # 이미지나 설정(compose.prod.yaml)이 바뀐 컨테이너만 다시 만든다. 그대로인 앱은 재시작되지 않는다
@@ -228,7 +245,8 @@ main() {
 pick_changed_apps() {
     local current="$1" last="" changed shared service monitoring
     BUILD_SERVICES=()
-    BUILD_AI=false
+    local app
+    for app in "${K3S_APPS[@]}"; do K3S_BUILD[$app]=false; done
     RESTART_NGINX=false
     RESTART_MONITORING=()
     [ -f "$STATE_FILE" ] && last="$(cat "$STATE_FILE")"
@@ -236,7 +254,7 @@ pick_changed_apps() {
     if [ "${DEPLOY_ALL:-0}" = 1 ]; then
         echo "  DEPLOY_ALL=1 → 앱 전부"
         BUILD_SERVICES=("${APP_SERVICES[@]}")
-        BUILD_AI=true
+        for app in "${K3S_APPS[@]}"; do K3S_BUILD[$app]=true; done
         RESTART_NGINX=true
         RESTART_MONITORING=("${MONITORING_SERVICES[@]}")
         return
@@ -245,7 +263,7 @@ pick_changed_apps() {
     if [ -z "$last" ] || ! git merge-base --is-ancestor "$last" "$current" 2>/dev/null; then
         echo "  마지막 배포 기록이 없거나 비교할 수 없음 → 앱 전부"
         BUILD_SERVICES=("${APP_SERVICES[@]}")
-        BUILD_AI=true
+        for app in "${K3S_APPS[@]}"; do K3S_BUILD[$app]=true; done
         RESTART_NGINX=true
         RESTART_MONITORING=("${MONITORING_SERVICES[@]}")
         return
@@ -259,15 +277,26 @@ pick_changed_apps() {
         echo "  공통 파일이 바뀜 → 앱 전부 ($(head -3 <<< "$shared" | tr '\n' ' '))"
         BUILD_SERVICES=("${APP_SERVICES[@]}")
     else
+        local extra
         for service in "${APP_SERVICES[@]}"; do
-            grep -q "^$(module_dir "$service")/" <<< "$changed" && BUILD_SERVICES+=("$service")
+            extra="${APP_EXTRA_PATHS[$service]:-}"
+            if grep -q "^$(module_dir "$service")/" <<< "$changed" \
+                || { [ -n "$extra" ] && grep -qE "$extra" <<< "$changed"; }; then
+                BUILD_SERVICES+=("$service")
+            fi
         done
     fi
-    # ai는 공통 파일(compose.prod.yaml 제외)이나 ai-service/ 아래가 바뀌면 다시 빌드한다. k3s 설정(infra/k8s/)은 매 배포 적용하므로 여기서 보지 않는다
-    if grep -qE "$AI_SHARED_PATHS|^${AI_MODULE}/" <<< "$changed"; then
-        BUILD_AI=true
-    fi
-    $BUILD_AI && echo "  ai 다시 빌드"
+    # k3s 앱은 공통 파일(compose.prod.yaml 제외)이나 그 앱 소스 폴더(와 K3S_EXTRA_PATHS)가 바뀌면 다시 빌드한다.
+    # k3s 설정(infra/k8s/)은 매 배포 적용하므로 여기서 보지 않는다
+    local pattern
+    for app in "${K3S_APPS[@]}"; do
+        pattern="${K3S_SHARED_PATHS}|^${K3S_MODULE[$app]}/"
+        [ -n "${K3S_EXTRA_PATHS[$app]}" ] && pattern+="|${K3S_EXTRA_PATHS[$app]}"
+        if grep -qE "$pattern" <<< "$changed"; then
+            K3S_BUILD[$app]=true
+            echo "  ${app} 다시 빌드"
+        fi
+    done
     grep -q '^infra/nginx/' <<< "$changed" && RESTART_NGINX=true
     # 바뀐 파일이 없으면 grep이 실패하므로 || true (set -e)
     monitoring="$(grep -oE '^infra/monitoring/[a-z]+/' <<< "$changed" || true)"
@@ -277,54 +306,65 @@ pick_changed_apps() {
     return 0
 }
 
-# k3s의 ai를 배포한다(머리말 참고). 실패하면 이전 버전으로 되돌리고 DEPLOY_REASON을 남긴 뒤 1을 돌려준다.
-#   $1: 공통 빌드 단계에 넘길 모듈 목록(Compose 앱 빌드와 같은 값이라야 Gradle을 한 번만 돈다)
-#   $2: 새 파드가 준비될 때까지 기다릴 최대 시간(초)
-deploy_ai() {
-    local modules="$1" wait_limit="$2" tag="$AI_DEPLOYED_TAG" names env_text env_hash
-    AI_PREVIOUS_TAG="$AI_DEPLOYED_TAG"
+# k3s 앱이 함께 쓰는 설정을 적용한다: 네임스페이스, 자동 스케일링(Prometheus Adapter), 로그·지표 수집기(Alloy).
+# 매 배포 적용하고, 바뀐 게 없으면 쿠버네티스가 아무것도 하지 않는다
+prepare_k3s() {
+    echo "▶ k3s 공통 설정 적용 (네임스페이스 · 자동 스케일링 · 로그·지표 수집)"
+    kubectl apply -f infra/k8s/namespace.yaml > /dev/null
+    kubectl apply -f infra/k8s/prometheus-adapter.yaml -f infra/k8s/alloy.yaml > /dev/null
+}
 
-    if $BUILD_AI; then
+# k3s 앱 하나를 배포한다(머리말 참고). 실패하면 이전 버전으로 되돌리고 DEPLOY_REASON을 남긴 뒤 1을 돌려준다.
+#   $1: 앱 이름(K3S_APPS)
+#   $2: 공통 빌드 단계에 넘길 모듈 목록(Compose 앱 빌드와 같은 값이라야 Gradle을 한 번만 돈다)
+#   $3: 새 파드가 준비될 때까지 기다릴 최대 시간(초)
+deploy_k3s_app() {
+    local app="$1" modules="$2" wait_limit="$3"
+    local image="palette-${app}" module="${K3S_MODULE[$app]}" tag="${K3S_TAG[$app]}" names env_text env_hash f
+    K3S_PREVIOUS_TAG[$app]="${K3S_TAG[$app]}"
+
+    if ${K3S_BUILD[$app]}; then
         tag="$APP_VERSION"
-        echo "▶ ai 빌드 (${AI_IMAGE}:${tag})"
-        docker build --build-arg MODULE="$AI_MODULE" --build-arg SERVICES="$modules" \
-            --build-arg APP_VERSION="$APP_VERSION" -t "${AI_IMAGE}:${tag}" .
+        echo "▶ ${app} 빌드 (${image}:${tag})"
+        docker build --build-arg MODULE="$module" --build-arg SERVICES="$modules" \
+            --build-arg APP_VERSION="$APP_VERSION" -t "${image}:${tag}" .
         # k3s는 Docker 이미지를 바로 못 본다. 레지스트리 없이 서버 안에서 넘겨 준다
-        echo "▶ ai 이미지를 k3s에 넣기"
-        docker save "${AI_IMAGE}:${tag}" | sudo k3s ctr images import - > /dev/null
+        echo "▶ ${app} 이미지를 k3s에 넣기"
+        docker save "${image}:${tag}" | sudo k3s ctr images import - > /dev/null
     else
-        echo "▶ ai: 바뀐 코드가 없어 지금 이미지를 그대로 씁니다 (${AI_IMAGE}:${tag})"
+        echo "▶ ${app}: 바뀐 코드가 없어 지금 이미지를 그대로 씁니다 (${image}:${tag})"
     fi
 
     # .env를 그대로 넣지 않고 Compose가 해석한 값(따옴표 제거·중복 이름 처리)에서 .env에 있는 이름만 골라 Secret으로 만든다.
     # Compose 앱이 받는 값과 똑같아진다(infra/k8s/ai/deployment.yaml 머리말). 값은 화면에 찍지 않는다
-    echo "▶ ai 설정(Secret) 갱신"
+    echo "▶ ${app} 설정(Secret) 갱신"
     names="$(grep -oE '^[A-Za-z_][A-Za-z0-9_]*' infra/.env | sort -u | paste -sd'|')"
     env_text="$(docker compose -f infra/compose.prod.yaml config --environment | grep -E "^(${names})=")"
-    kubectl apply -f infra/k8s/namespace.yaml > /dev/null
-    kubectl -n "$AI_NAMESPACE" create secret generic ai-env --from-env-file=<(printf '%s\n' "$env_text") \
+    kubectl -n "$K3S_NAMESPACE" create secret generic "${app}-env" --from-env-file=<(printf '%s\n' "$env_text") \
         --dry-run=client -o yaml | kubectl apply -f - > /dev/null
     # Secret 내용의 지문. .env만 바뀌어도 이 값이 바뀌어 파드가 새 값으로 다시 뜬다(deployment.yaml의 palette/env-hash)
     env_hash="$(printf '%s' "$env_text" | sha256sum | cut -c1-16)"
 
-    # 자동 스케일링(Adapter·HPA)·로그·지표 수집기(Alloy)까지 매 배포 적용한다. 바뀐 게 없으면 쿠버네티스가 아무것도 안 한다
-    echo "▶ k3s 설정 적용 (ai · 자동 스케일링 · 로그·지표 수집)"
-    kubectl apply -f infra/k8s/prometheus-adapter.yaml -f infra/k8s/alloy.yaml > /dev/null
-    sed -e "s/IMAGE_TAG/${tag}/" -e "s/ENV_HASH/${env_hash}/" infra/k8s/ai/deployment.yaml | kubectl apply -f - > /dev/null
-    kubectl apply -f infra/k8s/ai/service.yaml -f infra/k8s/ai/hpa.yaml > /dev/null
+    # Deployment는 태그와 지문을 바꿔 넣고, 나머지(service.yaml, hpa.yaml 등 그 폴더에 있는 것)는 그대로 적용한다
+    echo "▶ k3s 설정 적용 (${app})"
+    sed -e "s/IMAGE_TAG/${tag}/" -e "s/ENV_HASH/${env_hash}/" "infra/k8s/${app}/deployment.yaml" | kubectl apply -f - > /dev/null
+    for f in "infra/k8s/${app}"/*.yaml; do
+        [ "$(basename "$f")" = deployment.yaml ] && continue
+        kubectl apply -f "$f" > /dev/null
+    done
 
     # 새 파드가 준비 검사를 통과하고 옛 파드가 내려갈 때까지 기다린다. 바뀐 게 없으면 바로 끝난다
-    echo "▶ ai 롤링 업데이트 확인 (최대 ${wait_limit}초)"
-    if ! kubectl -n "$AI_NAMESPACE" rollout status deploy/ai --timeout="${wait_limit}s"; then
-        DEPLOY_REASON="ai(k3s) 새 파드가 ${wait_limit}초 안에 준비되지 않아 이전 버전으로 되돌렸습니다"
+    echo "▶ ${app} 롤링 업데이트 확인 (최대 ${wait_limit}초)"
+    if ! kubectl -n "$K3S_NAMESPACE" rollout status "deploy/${app}" --timeout="${wait_limit}s"; then
+        DEPLOY_REASON="${app}(k3s) 새 파드가 ${wait_limit}초 안에 준비되지 않아 이전 버전으로 되돌렸습니다"
         echo "✖ ${DEPLOY_REASON}"
-        kubectl -n "$AI_NAMESPACE" get pods -l app=ai
-        echo "▶ 최근 로그: ai 파드"
-        kubectl -n "$AI_NAMESPACE" logs -l app=ai --tail 80 --prefix 2>&1 || true
-        kubectl -n "$AI_NAMESPACE" rollout undo deploy/ai > /dev/null || true
+        kubectl -n "$K3S_NAMESPACE" get pods -l "app=${app}"
+        echo "▶ 최근 로그: ${app} 파드"
+        kubectl -n "$K3S_NAMESPACE" logs -l "app=${app}" --tail 80 --prefix 2>&1 || true
+        kubectl -n "$K3S_NAMESPACE" rollout undo "deploy/${app}" > /dev/null || true
         return 1
     fi
-    AI_DEPLOYED_TAG="$tag"
+    K3S_TAG[$app]="$tag"
 }
 
 # 배포가 끝나면 디스크를 정리한다. 배포마다 빌드 캐시·이미지가 쌓여 디스크(50GB)를 채운다(2026-11-19 빌드 캐시만 24GB, 82%).
@@ -333,13 +373,17 @@ clean_up_disk() {
     docker image prune -f > /dev/null || true   # 이름 없는 옛 이미지
     # 빌드 캐시는 최근에 쓴 5GB만 남긴다. 다 지우면 다음 빌드가 Gradle 의존성부터 다시 받아 느려진다
     docker builder prune -f --keep-storage 5GB > /dev/null || true
-    # ai 이미지: Docker 쪽은 k3s에 넣고 나면 필요 없어 지금 태그만 남긴다
-    docker images "$AI_IMAGE" --format '{{.Repository}}:{{.Tag}}' | grep -vx "${AI_IMAGE}:${AI_DEPLOYED_TAG}" \
-        | xargs -r docker rmi > /dev/null 2>&1 || true
-    # k3s 쪽은 지금 태그와 바로 전 태그만 남긴다. 바로 전 버전으로 손으로 되돌릴 수 있게(kubectl rollout undo)
-    sudo k3s ctr images ls -q | grep "^docker.io/library/${AI_IMAGE}:" \
-        | grep -v -e ":${AI_DEPLOYED_TAG}\$" -e ":${AI_PREVIOUS_TAG:-없음}\$" \
-        | xargs -r sudo k3s ctr images rm > /dev/null 2>&1 || true
+    local app image
+    for app in "${K3S_APPS[@]}"; do
+        image="palette-${app}"
+        # k3s 앱 이미지: Docker 쪽은 k3s에 넣고 나면 필요 없어 지금 태그만 남긴다
+        docker images "$image" --format '{{.Repository}}:{{.Tag}}' | grep -vx "${image}:${K3S_TAG[$app]:-없음}" \
+            | xargs -r docker rmi > /dev/null 2>&1 || true
+        # k3s 쪽은 지금 태그와 바로 전 태그만 남긴다. 바로 전 버전으로 손으로 되돌릴 수 있게(kubectl rollout undo)
+        sudo k3s ctr images ls -q | grep "^docker.io/library/${image}:" \
+            | grep -v -e ":${K3S_TAG[$app]:-없음}\$" -e ":${K3S_PREVIOUS_TAG[$app]:-없음}\$" \
+            | xargs -r sudo k3s ctr images rm > /dev/null 2>&1 || true
+    done
 }
 
 # 실패 이유와 함께 컨테이너 상태, 문제 서비스의 최근 로그를 보여 준다(서비스를 못 집으면 앱 전체)
