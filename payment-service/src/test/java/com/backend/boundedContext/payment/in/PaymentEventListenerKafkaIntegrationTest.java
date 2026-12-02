@@ -42,7 +42,7 @@ import tools.jackson.databind.ObjectMapper;
  * 가입 이벤트가 outbox → 릴레이 → Kafka(member.events) → 결제 컨슈머를 거쳐 지갑이 되는지 확인한다(TRSS-133 5-2).
  * Kafka는 EmbeddedKafka(테스트 JVM 안의 브로커), DB는 로컬 Docker PostgreSQL을 쓴다. 릴레이는 직접 호출한다.
  *
- * 이 테스트는 outbox를 혼자 읽는다고 가정한다 (SettlementOutboxRelayIntegrationTest와 같은 주의사항).
+ * 이 테스트는 outbox를 혼자 읽는다고 가정한다 (settlement-collector-service의 SettlementCollectorOutboxRelayIntegrationTest와 같은 주의사항).
  * - 같은 DB를 쓰는 앱(local 프로필)이 떠 있으면, 그 앱의 릴레이가 테스트 이벤트를 자기 Kafka로 먼저 보내 실패한다.
  * - DB에 남아 있던 다른 PENDING 이벤트도 함께 EmbeddedKafka로 발행된다. 그래서 PUBLISHED가 될 때까지 릴레이를 여러 번 돌린다.
  */
