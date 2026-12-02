@@ -15,6 +15,9 @@
 #   healthy(Flyway 마이그레이션 끝)가 될 때까지 기다린 뒤 settlement-collector(k3s)를 배포한다(migrate_settlement_first).
 #   수집 서비스는 스키마를 검사하지 않아(ddl-auto none), 마이그레이션 전에 새 코드로 뜨면 아직 없는 컬럼에 쓰다 이벤트가 DLT로 빠지기 때문이다.
 #   그동안 옛 수집 파드는 새 스키마에서 돌므로, 정산 후보 테이블 마이그레이션은 옛 코드가 계속 동작하게(컬럼 추가는 null 허용이나 기본값) 만든다.
+#   settlement를 먼저 바꾼 뒤 배포가 실패하면(settlement가 안 뜨거나 k3s 앱 배포 실패) settlement를 배포 전 이미지로 되돌린다(rollback_settlement).
+#   Compose 앱은 그대로 둔다는 실패 규칙을 지키고, 수집 서비스가 배포되지 못했을 때 구매 확정 이벤트를 받는 곳이 없어지지 않게 하기 위함이다.
+#   되돌린 settlement는 이미 적용된 새 마이그레이션 위에서 뜬다(Flyway는 모르는 새 버전을 무시하고, validate는 추가된 컬럼을 문제 삼지 않는다).
 # 처음 한 번 k3s를 설치해야 한다: sudo bash infra/scripts/setup-k3s.sh
 
 set -euo pipefail
@@ -26,7 +29,8 @@ APP_SERVICES=(gateway member market payment settlement delivery notification)
 declare -A APP_EXTRA_PATHS=([settlement]='^settlement-core/')
 
 # k3s에서 도는 앱. 앱 이름 = infra/k8s/<이름>/ 폴더 = Deployment·컨테이너 이름. 이미지는 palette-<이름>, Secret은 <이름>-env
-K3S_APPS=(ai settlement-collector)
+# 배포 순서대로 적는다. settlement-collector를 먼저 둬서, ai 배포가 실패해도 수집 서비스 배포는 끝난 뒤에 멈추게 한다
+K3S_APPS=(settlement-collector ai)
 K3S_NAMESPACE=palette
 # 앱 이름 → 소스 폴더(Gradle 모듈)
 declare -A K3S_MODULE=([ai]=ai-service [settlement-collector]=settlement-collector-service)
@@ -63,6 +67,7 @@ report_failure() {
     local rc=$?
     end_gateway_alert_silence   # 성공·실패 모두 배포 중 무음을 푼다(❌ 두 줄보다 먼저 출력되게 여기서 부른다)
     [ "$rc" -eq 0 ] && return
+    rollback_settlement         # settlement를 먼저 바꾼 뒤 실패했으면 배포 전 이미지로 되돌린다(❌ 두 줄보다 먼저)
     echo "❌ 단계: ${DEPLOY_STAGE}"
     echo "❌ 원인: ${DEPLOY_REASON:-${DEPLOY_STAGE} 중 명령이 실패했습니다 (위 로그 참고)}"
 }
@@ -159,7 +164,7 @@ main() {
     fi
 
     # settlement를 다시 빌드했으면 k3s 앱(수집 서비스)보다 먼저 다시 만들어 마이그레이션을 끝낸다(머리말 참고).
-    # 실패하면 여기서 멈춰 수집 서비스와 나머지 Compose 앱은 그대로 둔다
+    # 실패하면 여기서 멈추고 settlement는 배포 전 이미지로 되돌린다(report_failure → rollback_settlement). 수집 서비스와 나머지 Compose 앱은 그대로 둔다
     if [[ " ${BUILD_SERVICES[*]} " == *" settlement "* ]]; then
         DEPLOY_STAGE="settlement 마이그레이션"
         migrate_settlement_first "$wait_limit"
@@ -172,6 +177,8 @@ main() {
         DEPLOY_STAGE="${app}(k3s) 배포"
         deploy_k3s_app "$app" "$modules" "$wait_limit"
     done
+    # k3s 앱까지 배포됐으니 이 뒤의 실패에서는 settlement를 되돌리지 않는다(나머지 Compose 앱과 같이 새 코드로 둔다)
+    SETTLEMENT_PREVIOUS_IMAGE=""
 
     DEPLOY_STAGE="빌드·재시작"
     # 이미지나 설정(compose.prod.yaml)이 바뀐 컨테이너만 다시 만든다. 그대로인 앱은 재시작되지 않는다
@@ -322,6 +329,8 @@ pick_changed_apps() {
 #   $1: 기다릴 최대 시간(초)
 migrate_settlement_first() {
     local wait_limit="$1" started=$SECONDS status
+    # 지금 떠 있는 settlement의 이미지 ID. 실패하면 이 이미지로 되돌린다(rollback_settlement). 처음 배포라 컨테이너가 없으면 빈 값
+    SETTLEMENT_PREVIOUS_IMAGE="$(docker inspect -f '{{.Image}}' palette-settlement 2>/dev/null || true)"
     echo "▶ settlement 먼저 재시작 (마이그레이션을 끝낸 뒤 수집 서비스 배포, 최대 ${wait_limit}초)"
     docker compose -f infra/compose.prod.yaml up -d --no-deps settlement
     while true; do
@@ -343,6 +352,24 @@ migrate_settlement_first() {
         fi
         sleep 5
     done
+}
+
+# migrate_settlement_first로 settlement를 먼저 바꾼 뒤 배포가 실패하면, settlement를 배포 전 이미지로 다시 띄운다(머리말 참고).
+# report_failure(EXIT trap)에서 부른다. 되돌리기도 실패하면 DEPLOY_REASON에 남겨 Slack 알림으로 사람이 확인하게 한다.
+#   배포 전 이미지는 컨테이너를 다시 만든 뒤 이름 없는 이미지로 남아 있다(이미지 정리는 배포가 성공했을 때만 한다)
+SETTLEMENT_PREVIOUS_IMAGE=""
+rollback_settlement() {
+    local previous="$SETTLEMENT_PREVIOUS_IMAGE"
+    [ -z "$previous" ] && return 0
+    SETTLEMENT_PREVIOUS_IMAGE=""
+    DEPLOY_REASON="${DEPLOY_REASON:-${DEPLOY_STAGE} 중 명령이 실패했습니다 (위 로그 참고)}"
+    echo "▶ settlement를 배포 전 이미지로 되돌리기 (${previous:7:12})"
+    if docker tag "$previous" palette-settlement \
+        && docker compose -f infra/compose.prod.yaml up -d --no-deps --force-recreate settlement; then
+        DEPLOY_REASON+=". settlement는 배포 전 이미지로 되돌렸습니다"
+    else
+        DEPLOY_REASON+=". settlement를 배포 전 이미지로 되돌리지 못했습니다. 서버에서 palette-settlement를 확인하세요"
+    fi
 }
 
 # k3s 앱이 함께 쓰는 설정을 적용한다: 네임스페이스, 자동 스케일링(Prometheus Adapter), 로그·지표 수집기(Alloy).
