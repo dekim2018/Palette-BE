@@ -1,0 +1,89 @@
+server:
+  port: ${SETTLEMENT_COLLECTOR_PORT:8088}   # 밖에서 부르는 API는 없다. actuator는 관리 포트(Dockerfile의 MANAGEMENT_SERVER_PORT=9091)에 뜬다
+
+spring:
+  application:
+    name: settlement-collector-service
+
+  # 프로젝트 루트의 .env를 읽음 (없으면 무시). bootRun은 모듈 폴더에서 실행되므로 상위 폴더도 찾는다
+  config:
+    import: optional:file:.env[.properties],optional:file:../.env[.properties]
+
+  # settlement-service와 같은 settlement 스키마, 같은 계정(settlement_user)을 쓴다.
+  # 계정은 기본값 없이 받는다. 값이 없으면 DB_USERNAME(palette)으로 조용히 접속하지 않고 아예 뜨지 않는다
+  # (compose.prod.yaml의 settlement가 :?로 막는 것과 같은 보호. k3s Secret은 infra/.env에서 만든다).
+  # 로컬은 application-local.yaml, 테스트는 src/test/resources/application.properties가 기본값을 준다.
+  # 수집은 메시지 하나씩 처리해 커넥션을 많이 잡지 않는다(파드 하나 최대 5개)
+  datasource:
+    url: jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:5432}/${DB_NAME:palette}?currentSchema=settlement
+    username: ${SETTLEMENT_DB_USERNAME}
+    password: ${SETTLEMENT_DB_PASSWORD}
+    driver-class-name: org.postgresql.Driver
+    hikari:
+      maximum-pool-size: 5
+
+  jpa:
+    open-in-view: false
+    hibernate:
+      # 스키마의 주인은 settlement-service다(Flyway로 바꾸고 validate로 검사). 이 서비스는 검사하지 않는다.
+      # 배포에서는 settlement가 먼저 다시 떠 마이그레이션을 끝낸 뒤 이 서비스를 배포한다(deploy.sh migrate_settlement_first).
+      # 로컬에서도 settlement-service를 먼저 띄운다
+      ddl-auto: none
+
+  # 마이그레이션은 settlement-service만 실행한다. 이 서비스는 Flyway를 넣지 않는다(테스트에서만 켬)
+
+  # 구매 확정 이벤트(order.events)를 받는다(SettlementOrderConfirmedListener, groupId settlement-collector)
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    producer:
+      # 이 서비스는 이벤트를 발행하지 않는다. 실패한 메시지를 order.events-dlt로 보낼 때만 쓴다(KafkaConsumerConfig)
+      acks: all
+      properties:
+        enable.idempotence: true
+        max.block.ms: 5000
+        request.timeout.ms: 5000
+        delivery.timeout.ms: 10000
+    consumer:
+      group-id: ${spring.application.name}
+      auto-offset-reset: earliest   # 처음 구독할 때 Kafka에 남은 이벤트부터 읽는다(이미 처리한 것은 processed_event로 건너뜀)
+      enable-auto-commit: false
+    listener:
+      ack-mode: record              # 메시지 하나를 처리(커밋)한 뒤에 offset을 커밋한다
+
+
+# 정책 값. settlement-core의 SettlementPolicy가 읽는다. settlement-service와 같은 값이어야 한다(수수료율은 후보에 저장된다)
+custom:
+  jwt:
+    # 모든 서비스가 같은 값을 쓴다(common 보안 설정이 요구). 기본값 없이 환경변수(.env)로만 주입한다
+    secret: ${JWT_SECRET}
+    accessTokenExpireMinutes: 30
+  internal:
+    apiKey: ${INTERNAL_API_KEY}
+  cors:
+    allowedOrigins: ${CORS_ALLOWED_ORIGINS:http://localhost:5173,http://localhost:3000}
+  settlement:
+    feeRate: 10                # 수수료율(%). 후보를 만들 때 이 값으로 수수료를 계산해 저장한다. settlement-service와 반드시 같게
+    payDayOfMonth: 10
+    maxAttempts: 3
+    retryIntervalMinutes: ${SETTLEMENT_RETRY_INTERVAL_MINUTES:10}
+    batchChunkSize: 100
+    retryBatchSize: 50
+    maxSearchMonths: 12
+    processingRecheckMinutes: 5
+    exportMaxRows: 200000
+    ledgerRecheck:
+      enabled: false           # 수집 서비스는 원장 재대조를 하지 않는다(settlement-service가 한다)
+      lookbackDays: 2
+  outbox:
+    # 같은 스키마의 outbox_event는 settlement-service의 릴레이가 발행한다. 여기서도 켜면 같은 이벤트를 두 서비스가 함께 보낸다
+    relayEnabled: false
+    relayIntervalMillis: 1000
+    relayBatchSize: 100
+    maxRetryCount: 5
+    sendTimeoutMillis: 10000
+    topicPartitions: 3
+  kafka:
+    consumer:
+      maxRetries: 4
+      retryInitialIntervalMillis: 1000
+      retryMultiplier: 2.0
