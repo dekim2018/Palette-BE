@@ -1,4 +1,6 @@
-// settlement-service: 정산 후보, 월 정산 배치(Spring Batch), 지급.
+// settlement-service: 월 정산 배치(Spring Batch, 확정), 지급, 관리자와 판매자 정산 API.
+// 정산 후보 수집(구매 확정 이벤트 → 정산 후보)은 settlement-collector-service가 한다. 두 서비스가 같은 settlement 스키마를 쓰고,
+// 엔티티와 리포지토리, 마이그레이션은 settlement-core에 있다. 스키마의 주인은 이 서비스다(Flyway는 이 서비스만 실행).
 // Java 21·Lombok·Boot BOM·테스트 설정은 루트 allprojects에서 온다.
 plugins {
 	id("org.springframework.boot")
@@ -7,6 +9,8 @@ plugins {
 dependencies {
 	// webmvc, data-jpa, validation, security, kafka, jjwt, springdoc은 common이 api로 준다
 	implementation(project(":common"))
+	// 엔티티, 정책, 리포지토리, 정산 후보 생성, Flyway 마이그레이션(db/migration)
+	implementation(project(":settlement-core"))
 	// 월 정산 Job. 배치 메타 테이블은 Flyway(V1__settlement_baseline.sql)로 만든다
 	implementation("org.springframework.boot:spring-boot-starter-batch-jdbc")
 	implementation("org.springframework.boot:spring-boot-starter-flyway")

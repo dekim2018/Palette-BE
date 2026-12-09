@@ -23,7 +23,8 @@ import java.util.List;
  *
  * settlement-service는 주문 서비스가 아니라서 OrderConfirmedEvent를 직접 발행하지 않는다
  * (정산이 order.events 토픽에 가짜 주문 이벤트를 올리면 다른 컨슈머가 실제 주문으로 오해할 수 있다).
- * 대신 컨슈머(SettlementEventListener)가 이벤트를 받았을 때와 같은 메서드(SettlementFacade.createCandidates)를 직접 불러
+ * 대신 수집 서비스의 컨슈머(settlement-collector-service의 SettlementOrderConfirmedListener)가 이벤트를 받았을 때와 같은
+ * 후보 생성(settlement-core의 SettlementCreateCandidatesUseCase, 여기서는 SettlementFacade.createCandidates)을 직접 불러
  * 지난달 확정분 3건을 만든다. 후보가 만들어지는 결과는 이벤트 경로와 같다.
  *
  * 결제 시드(PaymentDataInit)가 같은 주문 -1(25,000원), -2(9,999원)로 HELD 홀딩을 만들어 두어서,

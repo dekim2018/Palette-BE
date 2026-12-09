@@ -16,7 +16,7 @@
 | 검색 | 상품명·카테고리 검색, 최신/가격순 정렬, 품절 제외 |
 | 장바구니·주문 | 여러 판매자 상품을 한 주문으로, 주문 생성 시 재고 예약(15분 미결제 시 만료), 결제 전 취소, 반품(1회), 결제 후 7일 자동 구매 확정 |
 | 예치금·결제 | 토스페이먼츠 충전(1만 원 단위), 지갑 → 홀딩 결제, 미사용 충전 건 취소, 반품 환불 |
-| 월 정산 | 구매 확정 시 정산 후보 생성, 매월 10일 Spring Batch 정산, 실패 시 재시도·수동 정산 |
+| 월 정산 | 구매 확정 이벤트로 정산 후보 수집(정산 수집 서비스), 매월 1~9일 사전 판별, 10일 Spring Batch 확정, 지급 예정일에 지급 스케줄러가 지급, 결과 모름 재확인과 원장 재대조 |
 | 관리자 | 판매자 심사·제재, 판매 중지, 반품 승인, 실패 거래 조회, 정산 관리 |
 
 ## 기술 스택
@@ -28,64 +28,71 @@
 | Database | PostgreSQL 17 |
 | Build | Gradle 9.7.1 (Kotlin DSL) |
 | API 문서 | springdoc-openapi 3.1.1 (Swagger UI) |
-| Infra | Docker Compose (로컬 DB) |
-| 기타 | Lombok, Spring Boot DevTools |
-| 도입 예정 | Spring Security + JWT, Redis(인증코드·Refresh Token), 토스페이먼츠 |
+| Messaging | Kafka (Outbox 이벤트) |
+| Search | Elasticsearch |
+| Infra | Docker Compose(앱 7개), k3s(ai, settlement-collector), Nginx, Grafana·Loki·Prometheus·Tempo |
+| 기타 | Spring Security + JWT, Redis, 토스페이먼츠·헥토, Lombok |
 | 협업 | GitHub, Jira(이슈 자동 연동) |
 
 ## 아키텍처
 
-v1은 Spring Boot 단일 애플리케이션이지만 모듈 경계를 서비스 경계처럼 지켜, 나중에 모듈 단위로 MSA 분리할 수 있게 설계합니다.
+입점형 이커머스. 예치금 결제, 구매 확정 전 홀딩, 월 정산을 서비스별로 나눈 MSA입니다.
 
-- 도메인을 `member`, `product`, `order`, `payment`, `settlement` 5개 컨텍스트로 나누고, 각 컨텍스트는 `in / app / domain / out` 헥사고날(포트-어댑터) 레이어를 가집니다.
-- 컨텍스트끼리는 `shared`의 이벤트·DTO로만 의존합니다.
-- 구매 확정·반품 승인처럼 시점이 다른 처리는 Outbox 이벤트로 연결합니다.
+```
+nginx → gateway(JWT 검사) → 서비스 → (HTTP / Kafka) → 다른 서비스
+```
+
+| 서비스 | 포트 | 실행 | 맡는 일 |
+| --- | --- | --- | --- |
+| gateway | 8000 | Compose | 인증, 라우팅 |
+| member-service | 8081 | Compose | 회원, 판매자, 인플루언서 |
+| market-service | 8082 | Compose | 상품, 검색, 장바구니, 주문, 쿠폰, 협약 |
+| payment-service | 8083 | Compose | 예치금, 충전, 결제, 환불, 홀딩, 정산 지급 |
+| settlement-service | 8084 | Compose | 월 정산 확정(Spring Batch), 지급, 결과 모름 재확인, 원장 재대조 |
+| settlement-collector-service | 8088 | k3s | 정산 수집: 구매 확정 이벤트 → 정산 후보 |
+| delivery-service | 8085 | Compose | 배송, 택배 추적 |
+| notification-service | 8086 | Compose | 알림(SSE) |
+| ai-service | 8087 | k3s | AI 추천, FAQ 챗봇 |
+
+- 데이터 서버: PostgreSQL(서비스별 스키마), Kafka(Outbox 이벤트), Redis, Elasticsearch
+- 정산 두 서비스는 같은 `settlement` 스키마를 쓰고, 공통 코드(엔티티, 정책, 마이그레이션)는 라이브러리 모듈 `settlement-core`에 있습니다. 스키마의 주인은 `settlement-service`입니다.
+
+### 핵심 설계 결정
+
+| 영역 | 결정 | 근거 |
+| --- | --- | --- |
+| 결제 | 선점 → 트랜잭션 밖 PG 호출 → 결과 기록, 결과를 모르면 PROCESSING으로 두고 재확인 | #327, #447 |
+| 정산 | 수집(이벤트) → 사전 판별 → 월 확정 Job → 지급 스케줄러, 지급은 멱등 키 3구간과 출력 대사 | #359, #361, #395 |
+| 정산 수집 분리 | 수집을 별도 서비스로 떼어 스케줄러가 없는 수집만 파티션 수까지 늘릴 수 있게 함 | 공유 계약 6장 |
+| 이벤트 | outbox → Kafka, 받는 쪽은 처리 기록으로 중복 방지 | #396, #412 |
+| 검색 | Elasticsearch, 변경은 outbox 이벤트로 색인 | #350, #412 |
 
 ## 프로젝트 구조
 
-MSA 전환 중이라 Gradle 멀티모듈입니다. 루트 `src`는 아직 서비스로 옮기지 않은 기존 모놀리스이고, 서비스 이동 PR마다 각 모듈로 옮겨지며 비워집니다.
-
 ```
 beadv8_2_TRSS_BE
-├── settings.gradle.kts       # 모듈 등록
-├── build.gradle.kts          # 모든 모듈 공통 설정(allprojects) + 루트 모놀리스
-├── src                       # 기존 모놀리스 (common에 의존)
-├── common                    # 모든 서비스가 같이 쓰는 global·shared·standard
-├── gateway                   # API Gateway (예정)
-├── member-service            # 서비스 모듈 (예정)
+├── settings.gradle.kts             # 모듈 등록
+├── build.gradle.kts                # 모든 모듈 공통 설정(allprojects) + 루트 모놀리스
+├── src                             # 기존 모놀리스(Application.java, db/migration). 서비스로 옮기고 남은 부분으로, `./gradlew :bootRun`(8080)으로 실행
+├── common                          # 모든 서비스가 같이 쓰는 global·shared·standard (라이브러리)
+├── gateway
+├── member-service
 ├── market-service
 ├── payment-service
+├── settlement-core                 # 정산 두 서비스가 같이 쓰는 엔티티, 정책, 리포지토리, 마이그레이션 (라이브러리)
 ├── settlement-service
+├── settlement-collector-service
 ├── delivery-service
 ├── notification-service
 ├── ai-service
-└── infra                     # 실행·배포 환경 (Docker Compose, Nginx, 모니터링, 배포 스크립트)
+├── load-test                       # 측정 도구
+├── docs                            # 기획서, 정책, 공유 계약, 예외 처리, 정산 지급 기준
+└── infra                           # Compose, k3s(k8s/), Nginx, 모니터링, 배포 스크립트
 ```
 
-루트 `src/main/java/com/backend`와 `common/src/main/java/com/backend`는 같은 패키지(`com.backend`)를 나눠 가집니다.
+각 서비스는 `boundedContext/<컨텍스트>` 아래 `in / app / domain / out` 헥사고날(포트-어댑터) 레이어를 가집니다. 서비스끼리는 `common`의 `shared` 이벤트와 DTO, 내부 HTTP API로만 연결합니다.
 
-```
-src/main/java/com/backend
-├── Application.java
-├── boundedContext            # 도메인 컨텍스트
-│   ├── member                #   회원·판매자
-│   ├── product               #   상품·카테고리·재고
-│   ├── order                 #   장바구니·주문
-│   ├── payment               #   예치금·충전·결제·환불
-│   └── settlement            #   월 정산
-│       ├── in                #     컨트롤러, 스케줄러, 이벤트 리스너
-│       ├── app               #     유스케이스, 포트
-│       ├── domain            #     엔티티, 상태 규칙, ErrorCode
-│       └── out               #     Repository, 외부 연동 어댑터
-├── shared                    # (common) 컨텍스트 간 이벤트·DTO
-├── global                    # (common) 공통 설정
-│   ├── batch                 #   Spring Batch 설정
-│   ├── eventPublisher        #   이벤트 발행
-│   ├── exception             #   DomainException, ErrorCode, GlobalExceptionHandler
-│   ├── jpa/entity            #   BaseEntity
-│   └── rsData                #   공통 응답 RsData
-└── standard                  # (common) 유틸리티
-```
+- 문서: [공유 계약](docs/palette_shared_contract.md) · [예외 처리](docs/palette_exception_handling.md) · [정산 지급 기준](docs/palette_settlement_payout_criteria.md) · [정책](docs/palette_policy.md) · [기획서](docs/palette_proposal.md)
 
 ## 실행 방법
 
@@ -134,6 +141,13 @@ SPRING_PROFILES_ACTIVE=local ./gradlew :bootRun
 ```
 
 `local` 프로필은 SQL 로그 같은 로컬 전용 설정(`application-local.yaml`)을 켭니다.
+
+서비스 모듈은 모듈 이름으로 실행합니다. 정산을 로컬에서 끝까지 보려면 정산 서비스를 먼저 띄워 마이그레이션을 적용한 뒤 수집 서비스를 띄웁니다.
+
+```bash
+SPRING_PROFILES_ACTIVE=local ./gradlew :settlement-service:bootRun            # 8084, 마이그레이션 실행
+SPRING_PROFILES_ACTIVE=local ./gradlew :settlement-collector-service:bootRun  # 8088, 구매 확정 이벤트 수집
+```
 
 ### 5. 확인
 

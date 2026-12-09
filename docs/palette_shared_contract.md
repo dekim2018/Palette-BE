@@ -798,13 +798,28 @@ public record TransferResultDto(String idempotencyKey, Long walletTransactionId,
 
 ## 6. settlement
 
-정산은 `settlement-service`(포트 8084, DB 스키마 `settlement`)입니다. 다른 서비스와는 아래처럼 연결합니다.
+정산은 두 서비스로 나뉩니다. 둘 다 DB 스키마 `settlement`를 같은 계정(`settlement_user`)으로 씁니다.
+
+| 서비스 | 실행 위치 | 맡는 일 |
+| --- | --- | --- |
+| `settlement-collector-service` (포트 8088) | k3s (`infra/k8s/settlement-collector`) | 수집: 구매 확정 이벤트(`order.events`)를 받아 정산 후보를 만든다. 스케줄러가 없어 파드를 `order.events` 파티션 수(3)까지 늘릴 수 있다 |
+| `settlement-service` (포트 8084) | Compose | 사전 판별, 월 정산 확정(Spring Batch), 지급, 결과 모름 재확인, 원장 재대조, 출력 대사, 관리자와 판매자 API, 판매자 제재 이벤트 |
+
+- 공통 코드는 라이브러리 모듈 `settlement-core`에 있습니다: 엔티티, 상태 규칙, 정책(`SettlementPolicy`), 리포지토리, 정산 후보 생성(`SettlementCreateCandidatesUseCase`), Flyway 마이그레이션(`db/migration`).
+- **스키마의 주인은 `settlement-service`입니다.** 마이그레이션은 이 서비스만 실행하고(`ddl-auto: validate`), 수집 서비스는 Flyway 없이 `ddl-auto: none`으로 뜹니다.
+- **배포 순서: 마이그레이션이 먼저입니다.** `settlement`를 다시 빌드하는 배포(`settlement-core`가 바뀐 경우 포함)에서 `deploy.sh`는 `settlement`(Compose)를 먼저 다시 만들고, healthy(Flyway 마이그레이션 끝)가 된 뒤에 수집 서비스(k3s)를 배포합니다(`migrate_settlement_first`). `settlement`가 뜨지 못하거나 그 뒤 k3s 앱 배포가 실패하면, `settlement`를 배포 전 이미지로 되돌리고 멈춥니다(`rollback_settlement`). k3s 앱은 수집 서비스를 `ai`보다 먼저 배포합니다. 수집 서비스는 스키마를 검사하지 않아, 마이그레이션 전에 새 코드로 뜨면 아직 없는 컬럼에 쓰다 이벤트가 DLT로 빠지기 때문입니다. 로컬에서도 `settlement-service`를 먼저 띄웁니다.
+- 마이그레이션이 끝나고 새 수집 파드가 뜨기 전까지는 옛 수집 코드가 새 스키마에서 돕니다. 그래서 정산 후보 테이블 마이그레이션은 옛 코드가 계속 동작하게 만듭니다(컬럼 추가는 null 허용이나 기본값, 컬럼 삭제·이름 변경은 코드가 더 이상 쓰지 않게 바꾼 다음 배포에서).
+- 정책 값(`custom.settlement.feeRate` 등)은 두 서비스의 `application.yaml`에 같은 값으로 둡니다. 수수료율은 후보를 만들 때 저장되므로 특히 같아야 합니다.
+  - 예외: 지급에만 쓰는 값(`custom.settlement.retryIntervalMinutes` 등)은 수집 서비스가 쓰지 않아 달라도 됩니다. 운영에서 지급 재시도 간격은 `settlement`가 120분(`compose.prod.yaml`의 `SETTLEMENT_RETRY_INTERVAL_MINUTES`)이고, 수집 서비스는 이 값을 `.env`에서 받지 않아 기본값 10분으로 뜹니다. 수집 서비스가 이런 값을 쓰게 되면 `infra/k8s/settlement-collector/deployment.yaml`의 env에 `settlement`와 같은 값을 넣습니다.
+- 수집 서비스는 Outbox 릴레이를 끕니다(`custom.outbox.relayEnabled: false`). 같은 스키마의 `outbox_event`는 `settlement-service`의 릴레이가 발행합니다.
+
+`settlement-service`는 다른 서비스와 아래처럼 연결합니다.
 
 | 방향 | 구현 | 동작 |
 | --- | --- | --- |
 | 정산 → 회원 (`getSeller`, `getSellers`, `findSellerByMemberId`) | `settlement-service`의 `MemberApiClient` (HTTP, `/internal/v1/sellers`) | 판매자 상태(제재 여부), 지급 대상 회원 ID, 상호명 조회. 회원 서비스가 응답하지 않으면 502로, 지급이라면 그 정산서는 실패로 기록되고 재시도 |
 | 정산 → 결제 (`transfer`, `findTransfer`) | `settlement-service`의 `PaymentApiClient` (HTTP, `/internal/v1/payments/transfers`) | 4xx는 결제가 거절(정산서 실패 기록), 5xx와 응답 없음은 결과 모름(정산서 PROCESSING, 재확인 스케줄러가 `findTransfer`로 확정). 지급 내역이 없으면 `data: null` → `Optional.empty` |
-| 주문 → 정산 (`OrderConfirmedEvent`) | 없음 (Kafka `order.events`) | 그대로 동작 |
+| 주문 → 정산 수집 (`OrderConfirmedEvent`) | 없음 (Kafka `order.events`, `settlement-collector-service`) | 그대로 동작 |
 
 정산 스케줄러는 기본으로 켜져 있습니다(`SETTLEMENT_SCHEDULING_ENABLED` 기본 true). 개발 서버의 재시도 간격은 120분입니다(`SETTLEMENT_RETRY_INTERVAL_MINUTES`).
 
@@ -912,10 +927,24 @@ public interface SettlementApi {
 
 | 이벤트 | 처리 | 멱등 기준 |
 | --- | --- | --- |
-| `OrderConfirmedEvent` | 주문 항목마다 정산 후보 생성(수수료 = 판매가 × 10 ÷ 100 버림, 정산월 = 확정일 KST 기준 월) | `processed_event`(eventId, `settlement`)로 재전달을 거르고, `settlement_candidate.order_item_id` 유니크로 한 번 더 막음 |
-| `SellerSanctionedEvent` | `holdSeller(sellerId, reason)`와 같은 처리, 처리 이력 trigger `EVENT` | `processed_event`(eventId, `settlement`), 지급 전 정산서만 HOLD로 바꾸므로 다시 와도 결과가 같다 |
+| `OrderConfirmedEvent` (수집 서비스) | 주문 항목마다 정산 후보 생성(수수료 = 판매가 × 10 ÷ 100 버림, 정산월 = 확정일 KST 기준 월) | `processed_event`(eventId, `settlement.order-confirmed`)로 재전달을 거르고, `settlement_candidate.order_item_id` 유니크로 한 번 더 막음 |
+| `SellerSanctionedEvent` (정산 서비스) | `holdSeller(sellerId, reason)`와 같은 처리, 처리 이력 trigger `EVENT` | `processed_event`(eventId, `settlement`), 지급 전 정산서만 HOLD로 바꾸므로 다시 와도 결과가 같다 |
 
-- Kafka 토픽 `order.events`를 `@KafkaListener`(groupId `settlement`)로 받는다(TRSS-139). 같은 토픽의 다른 주문 이벤트는 무시한다. `order.events`의 `OrderPaidEvent`도 `eventType` 헤더로 거른다(정산 코드 변경 없음).
+- Kafka 토픽 `order.events`를 수집 서비스의 `SettlementOrderConfirmedListener`(groupId `settlement-collector`)가 받는다. 같은 토픽의 다른 주문 이벤트는 무시한다. `order.events`의 `OrderPaidEvent`도 `eventType` 헤더로 거른다(정산 코드 변경 없음).
+- 수집을 `settlement-service`(groupId `settlement`)에서 옮기면서 groupId가 바뀌어, 수집 서비스는 처음 구독할 때 `auto-offset-reset: earliest`로 Kafka에 남은 이벤트(보관 72시간)를 처음부터 읽습니다. 처리 기록 이름(`settlement.order-confirmed`)은 그대로라 이미 처리한 이벤트는 건너뜁니다. 정산 서비스가 72시간 넘게 멈춘 뒤 옮기는 경우가 아니면 빠지는 이벤트가 없습니다.
+- **분리 배포 뒤 할 일: 옛 그룹 `settlement`의 `order.events` 오프셋 지우기.** 옛 그룹 `settlement`는 `seller.events` 때문에 계속 살아 있어, `order.events` 오프셋이 남으면 lag가 끝없이 늘어 지표·알림이 잘못 보이고, 분리 전 이미지로 되돌리면 그 사이 이벤트를 옛 리스너가 다시 처리합니다. 수집 서비스가 이벤트를 받는 것을 확인한 뒤 데이터 서버에서 한 번 실행합니다.
+  ```bash
+  # 1) 수집 서비스 그룹이 order.events를 따라잡았는지 확인(LAG가 0 근처)
+  docker exec palette-kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 \
+    --describe --group settlement-collector
+  # 2) 옛 그룹 settlement에서 order.events 오프셋만 지운다(seller.events 오프셋은 그대로 둔다)
+  docker exec palette-kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 \
+    --delete-offsets --group settlement --topic order.events
+  # 3) settlement 그룹에 seller.events만 남았는지 확인
+  docker exec palette-kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 \
+    --describe --group settlement
+  ```
+  `--delete-offsets`는 그 그룹이 해당 토픽을 구독하고 있지 않을 때만 지웁니다. 새 `settlement-service`(수집 리스너 없음)가 뜬 뒤에 실행합니다. 이 작업 뒤에 분리 전 이미지로 되돌리면 옛 리스너가 `earliest`로 남은 이벤트를 처음부터 읽지만, 처리 기록(`settlement.order-confirmed`)이 같아 후보가 중복되지는 않습니다.
 - `order.events`에 실리는 `OrderReturnedEvent`도 `eventType` 헤더로 거르고, 헤더가 없으면 봉투를 읽어 거른다(정산 코드 변경 없음). 반품된 주문은 구매 확정되지 않아 정산 후보가 생기지 않는다.
 - `SellerSanctionedEvent`는 토픽 `seller.events`를 같은 groupId `settlement`로 받는다(`SettlementSellerEventListener`). 같은 토픽의 다른 판매자 이벤트(철회 요청·철회 거절)는 정산이 할 일이 없어 무시한다. 회원은 `holdSeller`를 부르지 않는다(TRSS-161).
 - 이벤트가 오기 전에 지급이 도는 틈은 지급 직전 확인으로 막는다. 정산서를 지급하기 직전에 판매자 상태가 `SANCTIONED`이면 지급하지 않고 HOLD로 바꾼다(처리 이력 trigger는 지급을 시작한 경로). 제재 뒤에 새로 만들어지는 정산서는 월 정산 집계가 판매자 상태를 보고 처음부터 HOLD로 만든다.

@@ -54,7 +54,7 @@ import com.backend.shared.member.event.SellerWithdrawalRequestedEvent;
  * 실제로는 회원 서비스가 발행하지만, 같은 봉투·토픽 규칙(aggregateType SELLER → seller.events, 키 sellerId)을 쓰므로
  * 이 앱의 outbox로 발행해 같은 경로를 재현한다.
  * Kafka는 EmbeddedKafka, DB는 로컬 Docker PostgreSQL(settlement 스키마)을 쓴다. 릴레이는 직접 호출한다.
- * SettlementOutboxRelayIntegrationTest와 같은 이유로, 같은 DB를 쓰는 로컬 앱(local 프로필)은 꺼 두고 돌린다.
+ * settlement-collector-service의 SettlementCollectorOutboxRelayIntegrationTest와 같은 이유로, 같은 DB를 쓰는 로컬 앱(local 프로필)은 꺼 두고 돌린다.
  */
 @SpringBootTest(properties = {
         "custom.scheduling.enabled=false",   // 릴레이는 직접 호출한다
